@@ -5,6 +5,7 @@
 - 不需要额外部署服务，也不需要自己写定时器
 - 一个插件、一个供应商卡片，可以登录任意多个站点账号
 - 内置 new-api / one-api / sub2api / sub2api Pro 适配器；其它站点可以用**自定义 URL + Header + Body** 签到
+- 有些魔改站**只在密码登录时**才发放签到额度（登录响应的 `data.checked_in`），这类站点选**登录式签到**即可，不用自己写脚本
 - 余额：new-api 按站点 `quota_per_unit` 换算成美元，sub2api 直接读 USD；自定义接口也能读任意余额字段
 - 可选：登录时一并填写站点的 `sk-` API Key，就能把这个站点当作普通模型供应商在 Magpie 里使用
 - 账号失效重新登录时，可沿用上次的 URL / Header / Body，只更新令牌或直接沿用全部配置
@@ -17,6 +18,7 @@
 | sub2api（定制签到） | `GET /api/v1/user/checkin/status` + `POST /api/v1/user/checkin` | `/api/v1/auth/me` |
 | sub2api Pro | `GET /api/v1/redeem/checkin/status` + `POST /api/v1/redeem/checkin` | `/api/v1/auth/me` |
 | **自定义接口** | 自己填请求方法、URL、Header、Body；响应规则也可配置 | 可选的自定义余额地址 |
+| **登录式签到** | 没有签到接口，额度在 `POST /api/user/login` 时按 `data.checked_in` 发放 | 登录前后的 `/api/user/self` 余额差 |
 
 说明：
 
@@ -53,13 +55,14 @@ magpie plugin add "D:/path/to/magpie-api-checkin"
 
 在「插件」页的 **API 签到** 那一行点登录（或 `magpie plugin login api-checkin`），依次回答：
 
-1. **站点地址**：`https://api.example.com`（粘贴带 `/v1` 或 `/api/v1` 的地址也可以，会自动去掉）
+1. **站点地址**：`https://agentrouter.org`（粘贴带 `/v1` 或 `/api/v1` 的地址也可以，会自动去掉）
 2. **站点类型**：`自动检测` / `new-api` / `sub2api` / `sub2api Pro` / `自定义接口`
 3. **用户访问令牌 / JWT / Cookie**：见下面「怎么拿令牌」；自定义接口可以留空
 4. **账号备注（可选）**：例如 `主站-Alice`；留空会用用户名
 5. **用户 ID（可选）**：部分 one-api 分支要求 `New-API-User` 头，登录报「未提供用户 ID」时填这里
 6. **站点 API Key（可选）**：`sk-…`；只影响「能不能在 Magpie 里调用该站模型」，不影响签到
-7. 如果站点类型选了 **自定义接口**，还会继续问自定义签到和余额的字段（见下一节）
+7. **签到方式**：`标准接口`（默认）或 `登录式签到`——后者用于「额度只在密码登录时发」的魔改站，选了会再问登录邮箱/用户名和密码（见 [登录式签到](#登录式签到签到额度只在登录时发放)）
+8. 如果站点类型选了 **自定义接口**，还会继续问自定义签到和余额的字段（见下一节）
 
 内置类型在登录时会立即访问站点校验令牌，并自动识别平台（new-api / sub2api / sub2api Pro）。自定义接口不做强制探测，但会顺手尝试识别 new-api/sub2api；识别成功时账号名和余额会自动沿用，识别失败也不影响自定义签到。
 
@@ -184,6 +187,54 @@ JSON 里的普通花括号不受影响（只有 `{字母开头的名字}` 会被
 
 > 自定义配置只在登录时询问。要改 URL/Header/Body，请在该账号行用「重新登录 / Re-sign in」重新填一遍；直接改 `plugin-auth.json` 不推荐。
 
+## 登录式签到（签到额度只在登录时发放）
+
+有些 New API 魔改站不提供 `/api/user/checkin`，而是把每日额度**作为密码登录的副作用**发放：登录响应的 `data` 里带 `checked_in: true`，前端只有走一次登录才会弹「签到成功，新增额度已到账」。这类站点用「退出后重新登录」的方式签到。
+
+插件对此提供 **登录式签到** 选项：
+
+1. 添加账号时，**签到方式** 选 **登录式签到**
+2. **登录式签到：邮箱或用户名** —— 填站点登录用的**邮箱**最省事（New API 的登录接口同时接受邮箱和用户名），留空则自动取账号标签里的邮箱
+3. **登录式签到：密码** —— 站点登录密码，保存在 `plugin-auth.json` 的账号 metadata 里
+4. 访问令牌不需要填——这类站点不靠令牌读余额，插件也不会为它存任何令牌
+
+登录式账号的**余额**（用量卡数字、刷新按钮）是通过登录自动取得的**会话 Cookie** 读取的：插件在签到/查余额时 `POST /api/user/login`，从响应 `Set-Cookie` 里取出 `session=...`，用它读 `/api/user/self`。这个 Cookie 只在进程内缓存 **30 分钟**，过期自动重新登录再取，**从不落盘、也不写进 `plugin-auth.json`**。
+
+登录名的取值顺序：**手填的登录名 → 账号标签里的邮箱 → 账号用户名**。之所以优先邮箱，是因为这类站点常用 GitHub / LinuxDO 登录，账号里存的 `username` 是 `github_100001` 这种内部名，而用户在站点上记住的、以及顺手设置的密码都对应邮箱。
+
+每次签到的行为：
+
+- 先读 `/api/status`：站点若开着 `turnstile_check`，直接返回 `captcha`，不去试密码
+- `POST /api/user/login`，body 就是 `{username, password}`
+- 登录成功且 `data.checked_in === true` → `claimed`，奖励取登录前后余额差（换算成 USD）
+- 登录成功但 `checked_in` 不为真 → `done`（今天已经签过）
+- 密码错误 → `failed`；账号被封禁 → `ineligible`；要求人机验证 → `captcha`
+
+典型站点：`https://agentrouter.org`（Agent Router）。
+
+### 给已经添加过的账号补密码
+
+Magpie 的**添加账号**对话框只在「新加一个账号」时出现，已经加进去的账号点不进去补填 —— 所以插件带了这个脚本，不用删掉重加（登录式账号重加会重走一次登录探测，麻烦）。
+
+**最省事的办法：双击 `tools\edit-account.bat`。** 它会列出本插件的所有账号，逐个问是否修改备注 / 用户 ID / 站点 API Key / 登录名 / 登录密码（输入不回显、回车保持原值）。
+
+命令行用法（在插件目录下）：
+
+```bash
+# 先列出账号，看哪些还没配置
+node tools/edit-account.mjs
+
+# 编辑匹配的账号：交互逐项修改（按 key / 备注 / 用户名 / 邮箱 / 登录名匹配）
+node tools/edit-account.mjs "user@example.com"
+
+# 指定 magpie 配置目录（默认 %USERPROFILE%\.config\magpie）
+node tools/edit-account.mjs --dir "D:\path\to\.config\magpie" "user@example.com"
+```
+
+保存前会打印「已修改：N 项（字段名）」并要求 `y` 确认；确认后先把旧文件备份成 `plugin-auth.json.bak-<时间戳>` 再写回。密码只在那个进程的内存里出现，不打印、不写日志；工具本身**不读取、不打印**任何已保存的令牌。
+
+改完如果 Magpie 正开着，重启一次让它重新读账号配置；然后在 **设置 → 用量 → 插件** 里把 **API 签到** 的 **Daily check-in** 打开。
+
 ## 开启自动签到（重要）
 
 Magpie 默认**不**给任何插件开启自动签到。添加账号后需要手动打开一次：
@@ -207,7 +258,7 @@ Magpie 默认**不**给任何插件开启自动签到。添加账号后需要手
 magpie accounts checkin
 ```
 
-或在账号卡片上点 **Check in now**。
+它一次跑完所有有签到能力的插件账号（名字里写的是 WorkBuddy，但插件账号同样在里面），也可以在账号卡片上点 **Check in now**。
 
 ## 结果怎么看
 
@@ -289,7 +340,7 @@ magpie plugin login api-checkin
 
 | 现象 | 处理 |
 | --- | --- |
-| 登录失败「访问令牌被站点拒绝」 | 令牌错/过期；确认复制的是用户访问令牌而不是 `sk-`；只认 Cookie 的站点改贴 `session=...` |
+| 登录失败「访问令牌被站点拒绝」 | 令牌错/过期；确认复制的是用户访问令牌而不是 `sk-`；只认 Cookie 的站点改贴 `session=...`；登录式账号则确认**密码**正确（余额走登录自动取得的会话 Cookie，无需手填令牌） |
 | 签到提示「访问令牌已失效或没有权限（HTTP 403）」 | 403 **不一定**是令牌失效。很多魔改 new-api 把 `/api/user/checkin` 留作管理员接口（403），用户的签到在自定义路径；把站点类型换成「自定义接口」并填真实路径 |
 | 「站点要求提供用户 ID」 | 重新登录，在「用户 ID」里填站点控制台里的数字 ID；自定义接口也可以把 ID 写进请求头，例如 `"New-API-User":"{userId}"` |
 | 自定义接口返回 404/405 | 检查「接口地址」；相对路径要以 `/` 开头或直接填完整 URL。注意站点地址会自动去掉 `/v1`、`/api/v1` 后缀 |
@@ -332,23 +383,27 @@ npm test        # Node >= 18，89 个测试，全部使用本地 mock，不需�
 目录：
 
 ```
-index.mjs            插件入口：供应商声明、登录问题、ask 沿用流程、authorize、usage、checkin、models
-lib/auth.mjs         URL 规范化、JWT、new-api/sub2api 请求头、账号标签
-lib/config.mjs       自定义接口配置：Header 解析、占位符、校验、请求构造
-lib/custom.mjs       自定义接口签到 + 余额读取 + 响应判断
-lib/http.mjs         超时/错误归一化、消息提取
-lib/messages.mjs     站点常见文案判断（已签到/验证码/权限/令牌/限流）
-lib/platforms.mjs    平台探测 + new-api / sub2api / sub2api Pro 的签到、状态、余额
-lib/results.mjs      Magpie auth.checkin 的返回形状（outcome/credit/streak/message）
-lib/saved.mjs        从 plugin-auth.json 读取本插件账号，供重新登录沿用
-lib/values.mjs       JSON 路径、金额/连续天数提取
-test/                node:test 单元测试 + 本地 HTTP mock 端到端测试
-CHANGELOG.md         各版本更新记录
+index.mjs              插件入口：供应商声明、登录问题、ask 沿用流程、authorize、usage、checkin、models
+lib/auth.mjs           URL 规范化、JWT、new-api/sub2api 请求头、账号标签、登录式 key
+lib/config.mjs         自定义接口配置：Header 解析、占位符、校验、请求构造
+lib/custom.mjs         自定义接口签到 + 余额读取 + 响应判断
+lib/edit-account.mjs   编辑已保存账号的核心逻辑（mergeAccount 合并规则、备份、回读）
+lib/http.mjs           超时/错误归一化、消息提取
+lib/login-checkin.mjs  登录式签到：站点状态、登录、余额差算奖励、封禁/人机验证分流
+lib/messages.mjs       站点常见文案判断（已签到/验证码/权限/令牌/限流）
+lib/platforms.mjs      平台探测 + new-api / sub2api / sub2api Pro 的签到、状态、余额
+lib/results.mjs        Magpie auth.checkin 的返回形状（outcome/credit/streak/message）
+lib/saved.mjs          从 plugin-auth.json 读取本插件账号，供重新登录沿用
+lib/session-cookie.mjs 登录式账号：登录会话 Cookie 的短时内存缓存（30 分钟 TTL），不落盘
+lib/values.mjs         JSON 路径、金额/连续天数提取
+test/                  node:test 单元测试 + 本地 HTTP mock 端到端测试
+tools/edit-account.mjs  编辑已保存账号：改备注 / 用户 ID / API Key / 登录名 / 登录密码（不打印密钥，写前备份）
+CHANGELOG.md          各版本更新记录
 ```
 
 ### 已验证
 
-- 单元测试与本地 HTTP mock：89/89 通过（Node 24）
+- 单元测试与本地 HTTP mock：123/123 通过（Node 24）
 - 从 Magpie **0.1.1560** 的插件宿主代码核对了 `auth.checkin` 契约：返回 `outcome`（`claimed` / `done` / `ineligible` / `inactive` / `captcha` / `failed`）、`credit`、`streak`、`message`；Magpie 按北京日调度，并在失败后重试
 - 真实 Magpie **0.1.4685** + 本地 mock 站点（隔离配置目录）验证 0.4.0 登录流程：
   - 第一步显示「要新增账号，还是重新登录已有账号？」，默认项是「添加新账号」
