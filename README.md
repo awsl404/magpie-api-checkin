@@ -283,6 +283,10 @@ magpie plugin login api-checkin
 
 登录时填了 `sk-` API Key 的账号，插件会调用站点的 `/v1/models`，把模型列进 Magpie，并把聊天请求发到 `${站点}/v1`。没填 API Key 的账号不会列出模型，也不会把用户访问令牌误当成 API Key 发给站点。
 
+- **模型来源标识**：列表里每个模型显示为 `上游模型 ID · 账号名`，例如 `gpt-4o · alice · api.example.com`，一眼看出它来自哪个账号/站点。
+- **多账号各列各的**：模型在 Magpie 里的选择 ID 带账号专属命名空间（站点域名 + 账号身份短哈希），所以两个账号都有 `gpt-4o` 时会分别列出，不会互相覆盖；聊天请求会路由到对应账号，并向上游发送真实的模型名 `gpt-4o`。命名空间不包含令牌或 API Key；账号的用户 ID、用户名、备注等身份字段变化后会生成新的命名空间。
+- **兼容旧配置**：旧版保存的无命名空间模型 ID（如 `gpt-4o`）通过 Magpie 的 `former` 别名继续可用（已在 Magpie 0.1.7899 实测），但模型选择器只展示新的带来源 ID。
+
 模型上下文长度默认按 131072 / 输出 8192 标记，仅作占位；具体模型的实际上下文以站点为准。
 
 ## 故障排查
@@ -326,7 +330,7 @@ magpie plugin login api-checkin
 ## 开发与测试
 
 ```bash
-npm test        # Node >= 18，89 个测试，全部使用本地 mock，不需要网络
+npm test        # Node >= 18，90 个测试，全部使用本地 mock，不需要网络
 ```
 
 目录：
@@ -348,8 +352,11 @@ CHANGELOG.md         各版本更新记录
 
 ### 已验证
 
-- 单元测试与本地 HTTP mock：89/89 通过（Node 24）
+- 单元测试与本地 HTTP mock：90/90 通过（Node v26.14.0）
 - 从 Magpie **0.1.1560** 的插件宿主代码核对了 `auth.checkin` 契约：返回 `outcome`（`claimed` / `done` / `ineligible` / `inactive` / `captcha` / `failed`）、`credit`、`streak`、`message`；Magpie 按北京日调度，并在失败后重试
+- 真实 Magpie **0.1.7899** + 本地 mock 站点（隔离配置目录）验证 0.5.0 多账号模型：
+  - 两个账号共用同名模型 `gpt-shared` 时，`magpie provider api-checkin` 列出 4 个模型：两账号的 `gpt-shared` 各有带 `alice` / `bob` 的展示名和各自命名空间，不会互相覆盖
+  - `magpie provider test` 请求第二个账号的模型时，站点收到第二个账号的 API Key、上游真实模型名 `gpt-shared`；旧的无命名空间 ID（`gpt-shared`、`bob-only`、`alice-only`）仍分别路由到原账号/模型
 - 真实 Magpie **0.1.4685** + 本地 mock 站点（隔离配置目录）验证 0.4.0 登录流程：
   - 第一步显示「要新增账号，还是重新登录已有账号？」，默认项是「添加新账号」
   - 选择「添加新账号」→ 直接进入站点地址，**不显示已有站点**

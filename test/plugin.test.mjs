@@ -182,13 +182,15 @@ test("the loader gives each account its own base URL and never its access token"
   assert.equal(withKey.apiKey, "sk-test")
 })
 
-test("models are listed only for an account that brought an sk- key", async () => {
+test("models are listed only for an account that brought an sk- key, and say whose they are", async () => {
   await withServer(async (base) => {
     const hooks = await createPlugin({ client: {} }, {})
     const given = { models: {} }
+    const host = new URL(base).host
+    const account = { baseUrl: base, platform: "new-api" }
 
     const noKey = await hooks.provider.models(given, {
-      auth: { type: "api", key: "access-token", metadata: { baseUrl: base, platform: "new-api" } },
+      auth: { type: "api", key: "access-token", metadata: { ...account, userId: 5, username: "dev", email: `dev · ${host}` } },
     })
     assert.equal(noKey, given.models)
 
@@ -196,11 +198,58 @@ test("models are listed only for an account that brought an sk- key", async () =
       auth: {
         type: "api",
         key: "access-token",
-        metadata: { baseUrl: base, platform: "new-api", apiKey: "sk-test" },
+        metadata: { ...account, apiKey: "sk-test", userId: 5, username: "dev", label: "dev", email: `dev · ${host}` },
       },
     })
-    assert.deepEqual(Object.keys(listed), ["model-a", "model-b"])
-    assert.equal(listed["model-a"].api.url, `${base}/v1`)
-    assert.equal(listed["model-a"].providerID, "api-checkin")
+    const keys = Object.keys(listed)
+    assert.equal(keys.length, 2)
+    const entry = listed[keys[0]]
+    assert.ok(keys[0].endsWith("::model-a"))
+    assert.match(keys[0], new RegExp(`^${host.replace(/[^a-z0-9.-]+/g, "-")}-[0-9a-f]{8}::model-a$`))
+    assert.equal(entry.id, keys[0])
+    assert.equal(entry.name, `model-a · dev · ${host}`)
+    assert.equal(entry.api.id, "model-a")
+    assert.equal(entry.api.url, `${base}/v1`)
+    assert.equal(entry.providerID, "api-checkin")
+    assert.deepEqual(entry.former, ["model-a"])
+    assert.ok(!JSON.stringify(listed).includes("sk-test"))
+    assert.ok(!JSON.stringify(listed).includes("access-token"))
+  })
+})
+
+test("two accounts serving the same model names get separate models with their own labels", async () => {
+  await withServer(async (base) => {
+    const hooks = await createPlugin({ client: {} }, {})
+    const host = new URL(base).host
+    const authFor = (userId, username) => ({
+      type: "api",
+      key: `token-${username}`,
+      metadata: {
+        baseUrl: base,
+        platform: "new-api",
+        apiKey: `sk-${username}`,
+        userId,
+        username,
+        email: `${username} · ${host}`,
+      },
+    })
+
+    const alice = await hooks.provider.models({ models: {} }, { auth: authFor(5, "alice") })
+    const bob = await hooks.provider.models({ models: {} }, { auth: authFor(6, "bob") })
+    const again = await hooks.provider.models({ models: {} }, { auth: authFor(5, "alice") })
+
+    // The same account keeps its model ids; another account's never collide.
+    assert.deepEqual(Object.keys(again), Object.keys(alice))
+    assert.deepEqual(Object.keys(alice).filter((key) => key in bob), [])
+
+    const aliceEntry = alice[Object.keys(alice)[0]]
+    const bobEntry = bob[Object.keys(bob)[0]]
+    assert.equal(aliceEntry.name, `model-a · alice · ${host}`)
+    assert.equal(bobEntry.name, `model-a · bob · ${host}`)
+    assert.equal(aliceEntry.api.id, "model-a")
+    assert.equal(bobEntry.api.id, "model-a")
+    assert.notEqual(aliceEntry.id, bobEntry.id)
+    assert.deepEqual(aliceEntry.former, ["model-a"])
+    assert.deepEqual(bobEntry.former, ["model-a"])
   })
 })

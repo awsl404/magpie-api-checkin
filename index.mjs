@@ -9,6 +9,8 @@
 // `magpie accounts checkin`. The Usage card shows balance, the last result and
 // the Auto check-in switch.
 
+import { createHash } from "node:crypto"
+
 import {
   NO_TOKEN_KEY,
   PLATFORM_LABELS,
@@ -486,12 +488,33 @@ function userIdMismatch(stated, actual) {
   return `用户 ID 与令牌不匹配：令牌属于 #${Math.trunc(tokenUserId)}，你填写的是 #${stated}。一个站点多个用户时，请为每个账号使用各自的令牌和用户 ID。`
 }
 
-function modelEntry(id, baseUrl) {
+// Magpie keys a provider's models by id and keeps the first account's entry
+// when two accounts list the same name. Give every account's models their own
+// id, made from a short digest of the account's naming fields (never its
+// token or API key), so two accounts serving `gpt-4o` stay two models.
+function modelNamespace(account) {
+  let host = ""
+  try {
+    host = new URL(account.baseUrl).host.toLowerCase()
+  } catch {
+    // accountOf only returns a normalized base URL; stay safe on a plain object
+  }
+  const alias = host.replace(/^www\./, "").replace(/[^a-z0-9.-]+/g, "-").replace(/^-+|-+$/g, "") || "account"
+  const naming = [account.baseUrl, account.userId ?? "", account.username, account.email, account.label].join("\n")
+  const digest = createHash("sha256").update(naming).digest("hex").slice(0, 8)
+  return `${alias}-${digest}`
+}
+
+function modelEntry(id, baseUrl, { namespace = "", label = "" } = {}) {
+  const key = namespace ? `${namespace}::${id}` : id
   return {
-    id,
+    id: key,
     providerID: PROVIDER,
-    name: id,
+    name: label ? `${id} · ${label}` : id,
     api: { id, url: `${baseUrl}/v1`, npm: CHAT_SDK },
+    // A chat or route saved before ids were namespaced still names this
+    // model (Magpie's Model.Former); new picks only offer `id`.
+    ...(key !== id ? { former: [id] } : {}),
     status: "active",
     headers: {},
     options: {},
@@ -768,8 +791,13 @@ const server = async ({ client } = {}, _options = {}) => {
         try {
           const ids = await listModelIds(account)
           if (!ids?.length) return provider.models
+          const namespace = modelNamespace(account)
+          const label = nonEmptyString(account.email) || displayLabel(account)
           const out = {}
-          for (const id of ids.slice(0, 500)) out[id] = modelEntry(id, account.baseUrl)
+          for (const id of ids.slice(0, 500)) {
+            const entry = modelEntry(id, account.baseUrl, { namespace, label })
+            out[entry.id] = entry
+          }
           return out
         } catch {
           return provider.models

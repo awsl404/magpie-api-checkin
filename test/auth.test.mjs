@@ -115,12 +115,14 @@ test("accountOf reads Magpie's auth object", () => {
       quotaPerUnit: 500000,
       apiKey: "sk-1",
       username: "alice",
+      email: "alice · api.example.com",
     },
   })
   assert.equal(account.baseUrl, "https://api.example.com")
   assert.equal(account.platform, "new-api")
   assert.equal(account.userId, 11)
   assert.equal(account.apiKey, "sk-1")
+  assert.equal(account.email, "alice · api.example.com")
   assert.equal(account.token, token)
   assert.equal(account.cookie, false)
 })
