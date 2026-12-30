@@ -1,5 +1,22 @@
 # 更新记录
 
+## 0.6.0 — 2026-12-30
+
+### 新增
+
+- **Sub2API refresh_token 保存与自动续期**：为 sub2api / sub2api Pro 账号增加可选的 Refresh Token 登录项；填写后保存为 Magpie 的 OAuth 形状（`access` / `refresh` / `expires`，并镜像到 `metadata.token` / `metadata.refreshToken` / `metadata.expiresAt`）。旧账号和未填写 Refresh Token 的账号保持原有行为。
+- **两种续期触发**：访问令牌临近过期时由 Magpie 宿主在查询前调用 `auth.refresh` 自动保活续期；余额查询 / 签到遇到令牌过期（401/403）时在本次调用内刷新访问令牌并重试一次。
+- **轮换与并发**：刷新成功后写回新的 access token、refresh token 和过期时间；同一插件实例内合并并发刷新，宿主提供 `client.auth.lock` 时跨实例串行并复用已经轮换的新凭据，不会重复消耗一次性 refresh token。
+- **失败处理**：refresh token 失效、被撤销或被重复使用时提示重新登录，并让 Magpie 将该账号标记为需要重新登录；网络错误、5xx、408、超时或 Cloudflare 网页挑战等临时失败保留凭据稍后重试，不让账号退出；已刷新但保存失败时保留内存中的新凭据，下次先重试保存。
+- 测试数量从 90 增加到 **109**，全部通过。
+
+### 验证
+
+- 真实 Magpie **0.1.7899** + 本地 mock Sub2API 站点（隔离配置目录，不访问真实站点）：
+  - 余额查询第一次收到 401 后，`/api/v1/auth/refresh` 只调用一次（携带旧 refresh token），随后用新 access token 重试 `/api/v1/auth/me` 成功；`plugin-auth.json` 中 OAuth 形状与 metadata 镜像均更新为轮换后的新凭据。
+  - 预置 `expires` 在 5 分钟内时，Magpie 在执行余额查询前先完成刷新，再只用新 access token 请求 `/api/v1/auth/me`，没有用旧 access token 发请求。
+  - 预置已被站点拒绝的 refresh token 时，只请求一次刷新、不重试原请求，提示「Refresh Token 已失效或已被撤销，请重新登录」，已保存的旧凭据不被改写，`magpie providers` 显示账号已退出登录。
+
 ## 0.5.0 — 2026-12-30
 
 ### 修复 / 改进

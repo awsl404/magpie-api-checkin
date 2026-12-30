@@ -20,11 +20,19 @@ import {
   jwtUserId,
   jwtUsername,
   normalizeBaseUrl,
+  tokenExpiresAt,
   usd,
 } from "./lib/auth.mjs"
 import { validateCustomConfig } from "./lib/config.mjs"
 import { finiteNumber, nonEmptyString } from "./lib/http.mjs"
 import { PlatformError, checkinOf, detectPlatform, listModelIds, profileOf } from "./lib/platforms.mjs"
+import {
+  applyRefreshedAuth,
+  canRefresh,
+  isSub2RefreshPlatform,
+  refreshFailureMessage,
+  sub2RefreshCredentials,
+} from "./lib/refresh.mjs"
 import {
   inputsFromSaved,
   maskToken,
@@ -106,6 +114,13 @@ const PROMPTS = [
     key: "apiKey",
     message: "站点 API Key（可选）",
     placeholder: "sk-…；填写后可在 magpie 中直接使用该站模型",
+  },
+  {
+    type: "password",
+    key: "refreshToken",
+    message: "Refresh Token（可选，仅 Sub2API 使用）",
+    placeholder: "Sub2API 的 refresh_token；填写后访问令牌过期时可自动刷新，留空保持旧方式",
+    when: { key: "platform", op: "ne", value: "custom" },
   },
   {
     type: "select",
@@ -293,6 +308,7 @@ function savedPlaceholders(saved, withToken = false) {
     label: saved.label,
     userId: saved.userId,
     apiKey: saved.apiKey ? maskToken(saved.apiKey) : "",
+    refreshToken: saved.refreshToken ? maskToken(saved.refreshToken) : "",
     customUrl: saved.customUrl,
     customHeaders: saved.customHeaders
       ? "留空沿用上次的请求头；要修改请粘贴完整的新值"
@@ -412,7 +428,7 @@ async function nextReusePrompt(inputs) {
   if (inputs[REUSE_MODE] === "request") {
     return withKeepOption(
       nextPlainPrompt(inputs, {
-        skip: new Set(["token"]),
+        skip: new Set(["token", "refreshToken"]),
         placeholders: savedPlaceholders(saved),
       }),
       saved,
@@ -542,6 +558,158 @@ const server = async ({ client } = {}, _options = {}) => {
     }
   }
 
+  async function readAuth(getAuth) {
+    try {
+      const value = typeof getAuth === "function" ? await getAuth() : getAuth
+      return value && typeof value === "object" ? value : {}
+    } catch {
+      return {}
+    }
+  }
+
+  // Sub2API refresh tokens rotate and can be spent only once. Coalesce
+  // concurrent hook calls in this process by refresh token; Magpie's
+  // client.auth.lock (when present) extends that across processes.
+  const refreshing = new Map()
+  // A refresh the vendor already spent whose save to Magpie failed. Keep the
+  // new pair here so the next attempt saves it instead of sending the spent
+  // refresh token again (which a rotating vendor answers by revoking).
+  const unsavedRefreshes = new Map()
+
+  function refreshOnce(key, task) {
+    const running = refreshing.get(key)
+    if (running) return running
+    const promise = task().finally(() => {
+      if (refreshing.get(key) === promise) refreshing.delete(key)
+    })
+    refreshing.set(key, promise)
+    return promise
+  }
+
+  function unsavedKey(account) {
+    return `${nonEmptyString(account?.baseUrl).replace(/\/+$/, "")}\n${account?.refreshToken || ""}`
+  }
+
+  function saveFailure(error) {
+    return `已刷新访问令牌，但保存到 Magpie 失败：${String(error?.message || error).slice(0, 200)}`
+  }
+
+  async function saveRefreshedAuth(updated) {
+    if (typeof client?.auth?.set !== "function") {
+      throw new Error("当前 Magpie 主机不支持写入登录凭据，请升级 Magpie")
+    }
+    const answer = await client.auth.set({ path: { id: PROVIDER }, body: updated })
+    if (answer === false) throw new Error("Magpie 没有保存新的凭据")
+    return updated
+  }
+
+  // The host's own renewal (the auth.refresh hook) saves what the hook
+  // returns itself, so only in-band renewals (usage / check-in) save here.
+  async function retryUnsaved(account) {
+    const key = unsavedKey(account)
+    const pending = unsavedRefreshes.get(key)
+    if (!pending) return null
+    try {
+      await saveRefreshedAuth(pending)
+      if (unsavedRefreshes.get(key) === pending) unsavedRefreshes.delete(key)
+      return { ok: true, auth: pending }
+    } catch (error) {
+      return { ok: false, permanent: false, error: saveFailure(error) }
+    }
+  }
+
+  async function performRefresh(getAuth, account, baseAuth, { persist = true } = {}) {
+    return refreshOnce(unsavedKey(account), async () => {
+      const result = await sub2RefreshCredentials(account)
+      if (!result.ok) {
+        return {
+          ok: false,
+          permanent: result.permanent === true,
+          error: refreshFailureMessage(account, result),
+        }
+      }
+      const base =
+        baseAuth && typeof baseAuth === "object" ? baseAuth : await readAuth(getAuth)
+      const updated = applyRefreshedAuth(base, result)
+      if (!persist) return { ok: true, auth: updated }
+      try {
+        await saveRefreshedAuth(updated)
+      } catch (error) {
+        unsavedRefreshes.set(unsavedKey(account), updated)
+        return { ok: false, permanent: false, error: saveFailure(error) }
+      }
+      unsavedRefreshes.delete(unsavedKey(account))
+      return { ok: true, auth: updated }
+    })
+  }
+
+  /**
+   * Renew an account once and persist the result. Uses the host's renewal
+   * lock when available, then re-reads the stored record inside the lock so a
+   * token rotated by another window is adopted instead of spent twice.
+   */
+  async function refreshAccount(getAuth, account, { persist = true } = {}) {
+    if (!canRefresh(account)) {
+      return { ok: false, permanent: false, error: "账号缺少可用的 Refresh Token，无法刷新访问令牌" }
+    }
+    const before = await readAuth(getAuth)
+    const current = accountOf(before)
+    if (current.refreshToken && current.refreshToken !== account.refreshToken) {
+      return { ok: true, auth: before, adopted: true }
+    }
+
+    const lock = client?.auth?.lock
+    if (typeof lock === "function") {
+      let ran = false
+      let outcome
+      try {
+        outcome = await lock({ path: { id: PROVIDER } }, async (stored) => {
+          ran = true
+          const latest =
+            stored && typeof stored === "object" ? stored : await readAuth(getAuth)
+          const latestAccount = accountOf(latest)
+          if (latestAccount.refreshToken && latestAccount.refreshToken !== account.refreshToken) {
+            return { ok: true, auth: latest, adopted: true }
+          }
+          if (latestAccount.baseUrl && latestAccount.baseUrl !== account.baseUrl) {
+            return { ok: false, permanent: false, error: "账号配置已变更，请重试" }
+          }
+          if (!latestAccount.refreshToken || !canRefresh(latestAccount)) {
+            return {
+              ok: false,
+              permanent: true,
+              error: "账号缺少可用的 Refresh Token，请重新登录以保存新的凭据",
+            }
+          }
+          if (persist) {
+            const pending = await retryUnsaved(latestAccount)
+            if (pending) return pending
+          }
+          return performRefresh(getAuth, latestAccount, latest, { persist })
+        })
+      } catch (error) {
+        // The lock was busy or save failed; don't refresh outside it.
+        return {
+          ok: false,
+          permanent: false,
+          error: `刷新访问令牌未能取得同步锁：${String(error?.message || error).slice(0, 200)}`,
+        }
+      }
+      if (ran) {
+        return outcome && typeof outcome === "object"
+          ? outcome
+          : { ok: false, permanent: false, error: "刷新访问令牌失败" }
+      }
+      // Very old Magpie: client.auth.lock existed only as a stub that never
+      // calls the callback. Continue without cross-process serialization.
+    }
+    if (persist) {
+      const pending = await retryUnsaved(account)
+      if (pending) return pending
+    }
+    return performRefresh(getAuth, account, before, { persist })
+  }
+
   return {
     config: async (cfg) => {
       cfg.provider ??= {}
@@ -589,6 +757,7 @@ const server = async ({ client } = {}, _options = {}) => {
             }
             const token = nonEmptyString(inputs.token)
             const platform = nonEmptyString(inputs.platform) || "auto"
+            const refreshToken = nonEmptyString(inputs.refreshToken)
             if (!isValidPlatform(platform)) {
               return { type: "failed", error: `未知的站点类型：${platform}` }
             }
@@ -710,6 +879,12 @@ const server = async ({ client } = {}, _options = {}) => {
               userId: profile.userId ?? userId,
               token,
             })
+            // Sub2API can keep a rotating refresh token. Hand it to Magpie in
+            // its OAuth shape ({refresh, access, expires}) so the host's own
+            // keep-alive renewal calls our auth.refresh hook; other platforms
+            // (and answers without a refresh token) keep the API-auth shape.
+            const refreshable = Boolean(refreshToken) && isSub2RefreshPlatform(found.platform)
+            const expires = refreshable ? tokenExpiresAt(token) : 0
             const metadata = {
               baseUrl,
               platform: found.platform,
@@ -722,12 +897,16 @@ const server = async ({ client } = {}, _options = {}) => {
               quotaPerUnit: profile.quotaPerUnit || 500_000,
               apiKey: nonEmptyString(inputs.apiKey),
               token,
+              ...(refreshable ? { refreshToken, expiresAt: expires } : {}),
               detectedAt: new Date().toISOString(),
             }
             await toast(
               `${label} 已添加（${PLATFORM_LABELS[found.platform]}）${reused ? " · 沿用上次配置" : ""}`,
               "info",
             )
+            if (refreshable) {
+              return { type: "success", refresh: refreshToken, access: token, expires, metadata }
+            }
             return { type: "success", key: token, metadata }
           },
         },
@@ -747,7 +926,7 @@ const server = async ({ client } = {}, _options = {}) => {
       // Balance and the site's name for the Usage card. Magpie marks the
       // account as needing a new sign-in when a read says signIn: "expired".
       async usage(getAuth) {
-        const account = accountOf(await getAuth())
+        let account = accountOf(await getAuth())
         const plan = PLATFORM_LABELS[account.platform] || ""
         if (!account.baseUrl) {
           return { plan, error: "账号缺少站点地址，请重新登录", windows: [] }
@@ -755,8 +934,35 @@ const server = async ({ client } = {}, _options = {}) => {
         if (account.platform !== "custom" && !account.token) {
           return { plan, error: "账号缺少访问令牌，请重新登录", windows: [] }
         }
+        const attempt = async (who) => {
+          try {
+            return { profile: await profileOf(who) }
+          } catch (error) {
+            if (error instanceof PlatformError && error.kind === "auth" && canRefresh(who)) {
+              return { authExpired: true }
+            }
+            throw error
+          }
+        }
         try {
-          const profile = await profileOf(account)
+          let outcome = await attempt(account)
+          if (outcome.authExpired) {
+            const refreshed = await refreshAccount(getAuth, account)
+            if (!refreshed.ok) {
+              if (refreshed.permanent) {
+                return { plan, signIn: "expired", error: refreshed.error, windows: [] }
+              }
+              return { plan, error: refreshed.error, windows: [] }
+            }
+            account = accountOf(refreshed.auth)
+            // Retry the original query once with the renewed access token;
+            // never refresh again in this call.
+            outcome = await attempt(account)
+            if (outcome.authExpired) {
+              return { plan, signIn: "expired", error: "访问令牌已失效，请重新登录", windows: [] }
+            }
+          }
+          const profile = outcome.profile
           return {
             plan: (profile.siteName || plan || PROVIDER_NAME).slice(0, 60),
             balance: usd(profile.balance),
@@ -774,8 +980,53 @@ const server = async ({ client } = {}, _options = {}) => {
       // Magpie presses this once per account per day while Auto check-in is
       // on. Only the fields below are read: outcome, credit, streak, message.
       async checkin(getAuth) {
-        const account = accountOf(await getAuth())
+        let account = accountOf(await getAuth())
+        const result = await checkinOf(account)
+        if (!result?.authExpired || !canRefresh(account)) return result
+        const refreshed = await refreshAccount(getAuth, account)
+        if (!refreshed.ok) {
+          return {
+            ...result,
+            outcome: "failed",
+            message: refreshed.error,
+            ...(refreshed.permanent ? { signIn: "expired" } : {}),
+          }
+        }
+        account = accountOf(refreshed.auth)
+        // One retry only: a second auth refusal is reported, not refreshed.
         return checkinOf(account)
+      },
+
+      // Called by Magpie's own renewal (keep-alive or before a request) while
+      // the host holds the account's renewal lock. Return the fields Magpie
+      // merges over the stored OAuth record — including the mirrored
+      // metadata — and let the host do the save, so it also gets its
+      // "renewed" event and keeps the result if the save has to be retried.
+      async refresh(auth) {
+        const account = accountOf(auth)
+        if (!canRefresh(account)) {
+          const error = new Error("账号缺少可用的 Refresh Token，无法自动刷新")
+          error.signIn = "expired"
+          throw error
+        }
+        const outcome = await refreshAccount(async () => auth, account, { persist: false })
+        if (!outcome.ok) {
+          const error = new Error(outcome.error || "刷新访问令牌失败")
+          if (outcome.permanent) error.signIn = "expired"
+          throw error
+        }
+        const next = accountOf(outcome.auth)
+        const normalized = applyRefreshedAuth(outcome.auth || auth, {
+          access: next.token,
+          refresh: next.refreshToken,
+          expires: next.expiresAt,
+        })
+        return {
+          access: normalized.access,
+          refresh: normalized.refresh,
+          expires: normalized.expires,
+          metadata: normalized.metadata,
+        }
       },
     },
 

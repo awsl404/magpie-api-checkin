@@ -52,6 +52,7 @@ test("the manifest declares one keyless sign-in with the site questions", async 
   const keys = method.prompts.map((p) => p.key)
   assert.deepEqual(keys.slice(0, 6), ["url", "platform", "token", "label", "userId", "apiKey"])
   assert.deepEqual(keys.slice(6), [
+    "refreshToken",
     "customMethod",
     "customUrl",
     "customHeaders",
@@ -67,14 +68,19 @@ test("the manifest declares one keyless sign-in with the site questions", async 
   ])
   const platform = method.prompts.find((p) => p.key === "platform")
   assert.ok(platform.options.some((option) => option.value === "custom"))
+  const refreshToken = method.prompts.find((p) => p.key === "refreshToken")
+  assert.equal(refreshToken.type, "password")
+  assert.equal(refreshToken.when.op, "ne")
+  assert.equal(refreshToken.when.value, "custom")
   for (const prompt of method.prompts) {
-    if (!prompt.when) continue
+    if (!prompt.when || prompt.key === "refreshToken") continue
     assert.deepEqual(prompt.when, { key: "platform", op: "eq", value: "custom" })
   }
   assert.equal(typeof method.authorize, "function")
   assert.equal(typeof method.ask, "function")
   assert.equal(typeof hooks.auth.usage, "function")
   assert.equal(typeof hooks.auth.checkin, "function")
+  assert.equal(typeof hooks.auth.refresh, "function")
   assert.equal(typeof hooks.auth.loader, "function")
   assert.equal(hooks.provider.id, "api-checkin")
 })

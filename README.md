@@ -7,6 +7,7 @@
 - 内置 new-api / one-api / sub2api / sub2api Pro 适配器；其它站点可以用**自定义 URL + Header + Body** 签到
 - 余额：new-api 按站点 `quota_per_unit` 换算成美元，sub2api 直接读 USD；自定义接口也能读任意余额字段
 - 可选：登录时一并填写站点的 `sk-` API Key，就能把这个站点当作普通模型供应商在 Magpie 里使用
+- 可选：Sub2API 账号填写 `refresh_token` 后，访问令牌过期会自动续期并把轮换后的新令牌写回 Magpie
 - 账号失效重新登录时，可沿用上次的 URL / Header / Body，只更新令牌或直接沿用全部配置
 
 ## 支持的站点
@@ -59,7 +60,8 @@ magpie plugin add "D:/path/to/magpie-api-checkin"
 4. **账号备注（可选）**：例如 `主站-Alice`；留空会用用户名
 5. **用户 ID（可选）**：部分 one-api 分支要求 `New-API-User` 头，登录报「未提供用户 ID」时填这里
 6. **站点 API Key（可选）**：`sk-…`；只影响「能不能在 Magpie 里调用该站模型」，不影响签到
-7. 如果站点类型选了 **自定义接口**，还会继续问自定义签到和余额的字段（见下一节）
+7. **Refresh Token（可选，仅 Sub2API）**：Sub2API 的 `refresh_token`；填写后访问令牌过期可自动刷新，留空保持旧的手动重新登录方式。站点类型选「自定义接口」时不会问这一项
+8. 如果站点类型选了 **自定义接口**，还会继续问自定义签到和余额的字段（见下一节）
 
 内置类型在登录时会立即访问站点校验令牌，并自动识别平台（new-api / sub2api / sub2api Pro）。自定义接口不做强制探测，但会顺手尝试识别 new-api/sub2api；识别成功时账号名和余额会自动沿用，识别失败也不影响自定义签到。
 
@@ -73,9 +75,12 @@ magpie plugin add "D:/path/to/magpie-api-checkin"
 
 > `sk-` 开头的是 **API Key**，不是用户访问令牌，不能用来签到；它应该填在最后的可选 API Key 一栏。
 
-### sub2api 的 JWT
+### sub2api 的 JWT 与 Refresh Token
 
-浏览器登录站点 → F12 → **Application → Local Storage** → 复制 `access_token`（或 `token`）的值（JWT）。sub2api 的 JWT 有有效期，过期后重新登录一次即可。
+浏览器登录站点 → F12 → **Application → Local Storage**：
+
+- 复制 `auth_token`（或 `token`）的值（JWT）填到「用户访问令牌」。sub2api 的 JWT 有有效期，不填 Refresh Token 时过期后需要重新登录一次。
+- 可选：复制同一页的 `refresh_token` 填到「Refresh Token」。填了之后，JWT 快过期时 Magpie 会调用 Sub2API 的 `/api/v1/auth/refresh` 自动续期，也会在余额查询/签到时遇到令牌过期后自动刷新并重试一次。详细行为见下面「Sub2API 自动续期」。
 
 ## 自定义接口签到（任意站点）
 
@@ -279,6 +284,15 @@ Magpie 当前不会把「这次点的是新增还是重新登录」传给插件�
 magpie plugin login api-checkin
 ```
 
+### Sub2API 自动续期（Refresh Token）
+
+- **可选启用**：只有登录时填了 Refresh Token 的 Sub2API / Sub2API Pro 账号才自动续期；不填或旧的账号保持原来的行为（JWT 过期后重新登录）。
+- **两种触发方式**：Magpie 的保活任务会在访问令牌快过期（默认提前 5 分钟）时自动续期；`usage` 余额查询或 `checkin` 签到如果收到站点明确的令牌过期响应，会先刷新访问令牌、把原请求重试一次。
+- **保存轮换后的凭据**：Sub2API 每次刷新都会返回新的 `access_token` 和新的 `refresh_token`，旧的 refresh token 立即失效。成功后插件会把访问令牌、refresh token 和过期时间一起写回 Magpie 的 `plugin-auth.json`（OAuth 形状：`access` / `refresh` / `expires`，并同步 `metadata.token` / `metadata.refreshToken` / `metadata.expiresAt`），下次请求直接用新的凭据。
+- **并发只刷新一次**：同一个账号同时查询余额和签到时，插件会合并刷新请求并加锁；如果另一个任务已经刷新成功，会读取并使用新凭据，不会重复使用旧的 refresh token。
+- **失效与临时失败分开处理**：refresh token 已失效、被撤销或被重复使用时，会提示「Refresh Token 已失效或已被撤销，请重新登录」并让该账号标记为需要重新登录；网络错误、5xx、408、超时或 Cloudflare 网页挑战等临时失败会保留凭据，稍后重试，不会让账号退出。
+- **需要 Magpie 支持写入凭据**：自动续期使用 Magpie 宿主的 `auth.refresh`（保活）与 `client.auth.lock` / `client.auth.set`（请求内刷新）接口，已在 Magpie **0.1.7899** 上验证；更旧的 Magpie 若缺少 `auth.refresh` 只是不能提前保活（请求内刷新仍可用），缺少 `client.auth.lock` 时退回进程内合并刷新，缺少 `client.auth.set` 时会刷新但无法保存并提示升级或检查文件写入权限。
+
 ## 可选：把站点当模型供应商用
 
 登录时填了 `sk-` API Key 的账号，插件会调用站点的 `/v1/models`，把模型列进 Magpie，并把聊天请求发到 `${站点}/v1`。没填 API Key 的账号不会列出模型，也不会把用户访问令牌误当成 API Key 发给站点。
@@ -314,6 +328,9 @@ magpie plugin login api-checkin
 | 「用户 ID 与令牌不匹配」 | 填该令牌真实用户的数字 ID；一个用户一个令牌，不要混用 |
 | 同一站点第二个用户覆盖了第一个 | 两个账号同名；给至少一个填不同备注，或让插件用 `#用户ID`/令牌末四位区分 |
 | 沿用上次配置失败，提示令牌可能失效 | 重新登录，选择「只更新访问令牌」，填入新令牌 |
+| Sub2API 提示「Refresh Token 已失效或已被撤销，请重新登录」 | refresh token 已过期、被站点撤销，或被其它客户端用旧值重复刷新。用「重新登录已有账号」重新填一次访问令牌和 Refresh Token；也可以不填 Refresh Token，过期后手动重新登录 |
+| Sub2API 访问令牌过期但没自动续期 | 确认登录时填了 Refresh Token、站点类型是 sub2api / sub2api Pro（或自动检测到了 Sub2API），并且 Magpie 版本支持 `auth.refresh`（0.1.7899 已验证）；网络临时失败会保留凭据稍后重试 |
+| 提示「已刷新访问令牌，但保存到 Magpie 失败」 | 这次刷新出的新令牌暂时只保存在 Magpie 进程内存里，插件下次会先重试保存，不会重复消耗旧的 refresh token；如果一直失败，检查 `plugin-auth.json` 是否可写或 Magpie 版本是否过旧 |
 | 重新登录后多出一个账号 | 重新登录时备注填了新的。用原来的备注/用户名重新登录以覆盖原账号，或退出多余的那个 |
 | 供应商显示 0 models | 正常。只有填写 `sk-` API Key 的账号才会列模型 |
 | 升级 Magpie 后卡片没有签到行 | 需要支持 `auth.checkin` 的版本（0.1.1421+） |
@@ -323,14 +340,14 @@ magpie plugin login api-checkin
 - 访问令牌保存在 Magpie 的 `plugin-auth.json`（Unix 权限 600），签到结果在 `plugin-checkin.json`；插件不会把数据发往任何第三方，所有请求都直接发给你填写的站点。
 - 自定义请求头和请求体也会写进账号 metadata（同一个文件）。不要把 `plugin-auth.json` 或包含令牌的截图发给别人。
 - 自定义接口允许把请求发到另一个域名（例如余额接口），请只填你信任的地址。
-- 由于 Magpie 的插件登录会把问题答案一并写进账号 `metadata`，令牌在 `plugin-auth.json` 里会出现两份（`key` 与 `metadata.token`），但都在同一个权限受控的文件里。重新登录时插件会让两者一起更新。
+- 由于 Magpie 的插件登录会把问题答案一并写进账号 `metadata`，令牌在 `plugin-auth.json` 里会出现多份：普通 API 形状是 `key` 与 `metadata.token`；填写了 Refresh Token 的 Sub2API 账号是 OAuth 形状 `access` / `refresh` / `expires`，并在 `metadata` 里同步 `token` / `refreshToken` / `expiresAt`。它们都在同一个权限受控的文件里，重新登录或自动续期成功后插件会一起更新。refresh token 会随每次刷新旋转，旧的立即失效。
 - 重新登录时，插件只读取 `plugin-auth.json` 中 `api-checkin` / `api-checkin#...` 的条目，用来提供「沿用上次配置」选项；不会把令牌复制到新文件，也不会发往任何第三方。
 - 插件没有窗口页面，也不需要页面读取权限：站点的签到状态和按钮都在 Magpie 自带的用量页面里。
 
 ## 开发与测试
 
 ```bash
-npm test        # Node >= 18，90 个测试，全部使用本地 mock，不需要网络
+npm test        # Node >= 18，109 个测试，全部使用本地 mock，不需要网络
 ```
 
 目录：
@@ -342,6 +359,7 @@ lib/config.mjs       自定义接口配置：Header 解析、占位符、校验�
 lib/custom.mjs       自定义接口签到 + 余额读取 + 响应判断
 lib/http.mjs         超时/错误归一化、消息提取
 lib/messages.mjs     站点常见文案判断（已签到/验证码/权限/令牌/限流）
+lib/refresh.mjs      Sub2API refresh_token 刷新接口、凭据形状与失败分类
 lib/platforms.mjs    平台探测 + new-api / sub2api / sub2api Pro 的签到、状态、余额
 lib/results.mjs      Magpie auth.checkin 的返回形状（outcome/credit/streak/message）
 lib/saved.mjs        从 plugin-auth.json 读取本插件账号，供重新登录沿用
@@ -352,7 +370,11 @@ CHANGELOG.md         各版本更新记录
 
 ### 已验证
 
-- 单元测试与本地 HTTP mock：90/90 通过（Node v26.14.0）
+- 单元测试与本地 HTTP mock：109/109 通过（Node v26.14.0），包含 0.6.0 新增的 refresh token 刷新、轮换、并发合并、保存失败重试、宿主 `auth.refresh` / `auth.lock` / `auth.set` 契约测试
+- 真实 Magpie **0.1.7899** + 本地 mock Sub2API 站点（隔离配置目录）验证 0.6.0 自动续期：
+  - 余额查询遇到 401 时，插件通过 `/api/v1/auth/refresh` 刷新一次并用新 access token 重试成功；`plugin-auth.json` 的 OAuth 字段与 `metadata` 镜像均写回轮换后的凭据
+  - 预置访问令牌在 5 分钟内到期时，Magpie 在查询前先调用 `auth.refresh` 保活续期，再用新 access token 请求，不会先用旧令牌请求
+  - 预置失效的 refresh token 时只尝试刷新一次、不重试原请求，账号被标记为需重新登录且已保存凭据保持不变
 - 从 Magpie **0.1.1560** 的插件宿主代码核对了 `auth.checkin` 契约：返回 `outcome`（`claimed` / `done` / `ineligible` / `inactive` / `captcha` / `failed`）、`credit`、`streak`、`message`；Magpie 按北京日调度，并在失败后重试
 - 真实 Magpie **0.1.7899** + 本地 mock 站点（隔离配置目录）验证 0.5.0 多账号模型：
   - 两个账号共用同名模型 `gpt-shared` 时，`magpie provider api-checkin` 列出 4 个模型：两账号的 `gpt-shared` 各有带 `alice` / `bob` 的展示名和各自命名空间，不会互相覆盖
